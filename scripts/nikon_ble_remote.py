@@ -83,28 +83,66 @@ REMOTE_R2_CHR_UUID = "00002086-3dd4-4255-8d62-6dc7b9bd5561"  # Readable status
 COMPANY_ID = 0x0399
 
 # Control modes (written to REMOTE_SHUTTER_CHR as [mode, command])
+# These are from furble's Nikon.h:
 MODE_SHUTTER = 0x02
 MODE_VIDEO = 0x03
-MODE_MENU = 0x04
-MODE_PLAYBACK = 0x05
 
 # Control commands
 CMD_PRESS = 0x02
 CMD_RELEASE = 0x00
 
-# Experimental zoom/navigation command bytes.
-# The ML-L7 remote supports zoom (+/-) and multi-selector on P1100.
-# These values are educated guesses based on protocol analysis.
-# If they don't work, use 'discover' + 'probe' to find correct values.
-MODE_ZOOM_IN = 0x06    # Experimental: zoom tele (+)
-MODE_ZOOM_OUT = 0x07   # Experimental: zoom wide (-)
-MODE_NAV_UP = 0x08     # Experimental: multi-selector up
-MODE_NAV_DOWN = 0x09   # Experimental: multi-selector down
-MODE_NAV_LEFT = 0x0A   # Experimental: multi-selector left
-MODE_NAV_RIGHT = 0x0B  # Experimental: multi-selector right
-MODE_NAV_OK = 0x0C     # Experimental: OK/apply button
-MODE_FN1 = 0x0D        # Experimental: Fn1 button
-MODE_FN2 = 0x0E        # Experimental: Fn2 button
+# ---------------------------------------------------------------------------
+# P1100 capability map (discovered from REMOTE_W1 / 0x2082 on real hardware)
+# ---------------------------------------------------------------------------
+# The W1 characteristic on P1100 returns a list of supported mode bytes:
+#   02 02 03 03 0f 0f 11 11 12 12 13 13 14 14
+#   28 28 29 29 20 20 21 21 00 00 ...
+#
+# Confirmed modes:
+#   0x02 = Shutter (confirmed by furble)
+#   0x03 = Video   (confirmed by furble)
+#
+# Discovered modes (need user testing with 'probe' to map functions):
+#   0x0F = ? (unknown - try: probe 0x0f)
+#   0x11 = ? (unknown - try: probe 0x11)
+#   0x12 = ? (unknown - try: probe 0x12)
+#   0x13 = ? (unknown - try: probe 0x13)
+#   0x14 = ? (unknown - try: probe 0x14)
+#   0x20 = ? (unknown - try: probe 0x20)
+#   0x21 = ? (unknown - try: probe 0x21)
+#   0x28 = ? (unknown - try: probe 0x28)
+#   0x29 = ? (unknown - try: probe 0x29)
+#
+# Expected ML-L7 functions on P1100 (to be mapped):
+#   zoom in (+), zoom out (-), nav up, nav down, nav left, nav right,
+#   OK/apply, Fn1, Fn2, menu, playback
+#
+# Tentative mapping (UNVERIFIED - update after probing):
+MODE_UNKNOWN_0F = 0x0F
+MODE_UNKNOWN_11 = 0x11
+MODE_UNKNOWN_12 = 0x12
+MODE_UNKNOWN_13 = 0x13
+MODE_UNKNOWN_14 = 0x14
+MODE_UNKNOWN_20 = 0x20
+MODE_UNKNOWN_21 = 0x21
+MODE_UNKNOWN_28 = 0x28
+MODE_UNKNOWN_29 = 0x29
+
+# Aliases for interactive commands (will be updated once probing confirms)
+# Reasonable guesses based on grouping:
+#   0x11-0x14 (4 values) → likely nav up/down/left/right
+#   0x20-0x21 (2 values) → likely zoom in/out
+#   0x28-0x29 (2 values) → likely Fn1/Fn2
+#   0x0F (1 value) → likely OK/apply
+MODE_ZOOM_IN = 0x20    # Tentative: zoom tele (+)
+MODE_ZOOM_OUT = 0x21   # Tentative: zoom wide (-)
+MODE_NAV_UP = 0x11     # Tentative: multi-selector up
+MODE_NAV_DOWN = 0x12   # Tentative: multi-selector down
+MODE_NAV_LEFT = 0x13   # Tentative: multi-selector left
+MODE_NAV_RIGHT = 0x14  # Tentative: multi-selector right
+MODE_NAV_OK = 0x0F     # Tentative: OK/apply button
+MODE_FN1 = 0x28        # Tentative: Fn1 button
+MODE_FN2 = 0x29        # Tentative: Fn2 button
 
 # Saved cameras config file
 CONFIG_DIR = Path.home() / ".config" / "nikon-ble-remote"
@@ -382,8 +420,7 @@ async def _send_mode_cmd(client, shutter_chr, mode: int, label: str,
         print(f"  {label} failed on 0x2083: {e}")
 
     # Also try W1 characteristic for experimental commands
-    if w1_chr is not None and mode not in (MODE_SHUTTER, MODE_VIDEO,
-                                            MODE_MENU, MODE_PLAYBACK):
+    if w1_chr is not None and mode not in (MODE_SHUTTER, MODE_VIDEO):
         try:
             await client.write_gatt_char(w1_chr, press, response=True)
             await asyncio.sleep(0.1)
@@ -445,6 +482,46 @@ async def _cmd_probe(client, shutter_chr, cmd: str):
               f"then [{mode_val:#04x}, 0x00]")
     except Exception as e:
         print(f"  Probe failed: {e}")
+
+
+async def _cmd_probe_all(client, shutter_chr):
+    """Probe all 9 P1100 capability mode bytes one by one.
+
+    Sends [mode, 0x02] then [mode, 0x00] for each mode discovered in the
+    W1 capability map (excluding 0x02=shutter and 0x03=video which are known).
+    Pauses between each so you can observe the camera's reaction.
+    """
+    # All modes from P1100 W1 capability map, excluding shutter (0x02) and video (0x03)
+    p1100_modes = [
+        (0x0F, "0x0F (tentative: OK/apply)"),
+        (0x11, "0x11 (tentative: nav up)"),
+        (0x12, "0x12 (tentative: nav down)"),
+        (0x13, "0x13 (tentative: nav left)"),
+        (0x14, "0x14 (tentative: nav right)"),
+        (0x20, "0x20 (tentative: zoom in)"),
+        (0x21, "0x21 (tentative: zoom out)"),
+        (0x28, "0x28 (tentative: Fn1)"),
+        (0x29, "0x29 (tentative: Fn2)"),
+    ]
+
+    print("  Probing all P1100 capability modes (excluding shutter/video)...")
+    print("  Watch the camera and note what each mode does.\n")
+
+    for mode_val, label in p1100_modes:
+        press = bytes([mode_val, CMD_PRESS])
+        release = bytes([mode_val, CMD_RELEASE])
+        try:
+            await client.write_gatt_char(shutter_chr, press, response=True)
+            await asyncio.sleep(0.15)
+            await client.write_gatt_char(shutter_chr, release, response=True)
+            print(f"  [{label}] sent OK — what happened on camera?")
+        except Exception as e:
+            print(f"  [{label}] FAILED: {e}")
+
+        # Wait so user can observe the camera
+        await asyncio.sleep(1.5)
+
+    print("\n  Done! Tell me which modes triggered which actions.")
 
 
 async def _cmd_w1_write(client, w1_chr, cmd: str):
@@ -550,11 +627,23 @@ async def discover_camera(device_or_address):
                 print("\n  Known Nikon characteristics found:")
                 known = {
                     REMOTE_PAIR_CHR_UUID: "REMOTE_PAIR (pairing handshake)",
-                    REMOTE_SHUTTER_CHR_UUID: "REMOTE_SHUTTER (shutter/video control)",
+                    REMOTE_SHUTTER_CHR_UUID: "REMOTE_SHUTTER (write [mode,cmd] for control)",
                     REMOTE_IND1_CHR_UUID: "REMOTE_IND1 (status indications)",
-                    REMOTE_W1_CHR_UUID: "REMOTE_W1 (writable, possibly zoom/nav)",
+                    REMOTE_W1_CHR_UUID: "REMOTE_W1 (capability map: lists supported modes)",
                     REMOTE_R1_CHR_UUID: "REMOTE_R1 (readable status)",
                     REMOTE_R2_CHR_UUID: "REMOTE_R2 (readable status)",
+                    "00002000-3dd4-4255-8d62-6dc7b9bd5561": "PAIR_CHR (Smart Device pairing)",
+                    "00002001-3dd4-4255-8d62-6dc7b9bd5561": "UNK4/UNK7 (read/write, unknown)",
+                    "00002002-3dd4-4255-8d62-6dc7b9bd5561": "ID_CHR (write device identity string)",
+                    "00002003-3dd4-4255-8d62-6dc7b9bd5561": "Camera name (read)",
+                    "00002004-3dd4-4255-8d62-6dc7b9bd5561": "Camera capabilities (read/write)",
+                    "00002005-3dd4-4255-8d62-6dc7b9bd5561": "Unknown (read/write)",
+                    "00002006-3dd4-4255-8d62-6dc7b9bd5561": "TIME_CHR (time sync, read/write)",
+                    "00002007-3dd4-4255-8d62-6dc7b9bd5561": "GEO_CHR (GPS location, write)",
+                    "00002008-3dd4-4255-8d62-6dc7b9bd5561": "NOT1 (notification, read/write/notify)",
+                    "00002009-3dd4-4255-8d62-6dc7b9bd5561": "UNK0/UNK1 (status flags, read)",
+                    "0000200b-3dd4-4255-8d62-6dc7b9bd5561": "Serial number (read)",
+                    "00002a19-3dd4-4255-8d62-6dc7b9bd5561": "Battery level (read, 0x64=100%)",
                 }
                 for char in nikon_svc.characteristics:
                     label = known.get(char.uuid, "UNKNOWN - needs investigation")
@@ -724,27 +813,26 @@ async def connect_and_control(camera_info: dict):
             print("  s        - Shutter press (hold)")
             print("  r        - Shutter release")
             print("  v        - Start/stop video recording")
-            print("  -------- Zoom (experimental) --------")
+            print("  -------- Zoom (tentative: 0x20/0x21) --------")
             print("  +/=      - Zoom in (tele)")
             print("  -        - Zoom out (wide)")
             print("  z        - Continuous zoom in (hold 1s)")
             print("  x        - Continuous zoom out (hold 1s)")
-            print("  -------- Navigation (experimental) --------")
+            print("  -------- Navigation (tentative: 0x11-0x14,0x0F) --")
             print("  w/up     - Multi-selector up")
             print("  a/left   - Multi-selector left")
             print("  d/right  - Multi-selector right")
             print("  k/down   - Multi-selector down")
             print("  o/ok     - OK / apply")
-            print("  -------- Function buttons --------")
-            print("  m        - Menu (MODE_MENU press+release)")
-            print("  b        - Playback (MODE_PLAYBACK press+release)")
-            print("  1        - Fn1 (experimental)")
-            print("  2        - Fn2 (experimental)")
-            print("  -------- Discovery --------")
-            print("  probe N  - Send byte [N, 0x02] to shutter chr (test modes)")
-            print("  w1 HH..  - Write hex bytes to W1 characteristic")
-            print("  read     - Read all readable characteristics")
-            print("  q        - Quit")
+            print("  -------- Function buttons (tentative) --------")
+            print("  1        - Fn1 (0x28)")
+            print("  2        - Fn2 (0x29)")
+            print("  -------- Discovery / Protocol Testing --------")
+            print("  probe N      - Send [N, 0x02]+[N, 0x00] to shutter chr")
+            print("  probe all    - Probe all 9 P1100 capability modes")
+            print("  w1 HH..      - Write hex bytes to W1 characteristic")
+            print("  read         - Read all readable characteristics")
+            print("  q            - Quit")
             print()
 
             video_recording = False
@@ -814,11 +902,6 @@ async def connect_and_control(camera_info: dict):
                     await _send_mode_cmd(client, shutter_chr, MODE_NAV_OK,
                                          "Nav: OK", w1_chr=w1_chr)
                 # --- Function buttons ---
-                elif cmd == "m":
-                    await _send_mode_cmd(client, shutter_chr, MODE_MENU, "Menu")
-                elif cmd == "b":
-                    await _send_mode_cmd(client, shutter_chr, MODE_PLAYBACK,
-                                         "Playback")
                 elif cmd == "1":
                     await _send_mode_cmd(client, shutter_chr, MODE_FN1,
                                          "Fn1", w1_chr=w1_chr)
@@ -826,6 +909,8 @@ async def connect_and_control(camera_info: dict):
                     await _send_mode_cmd(client, shutter_chr, MODE_FN2,
                                          "Fn2", w1_chr=w1_chr)
                 # --- Discovery / probe commands ---
+                elif cmd == "probe all":
+                    await _cmd_probe_all(client, shutter_chr)
                 elif cmd.startswith("probe "):
                     await _cmd_probe(client, shutter_chr, cmd)
                 elif cmd.startswith("w1 "):
