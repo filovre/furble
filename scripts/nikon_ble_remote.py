@@ -2,11 +2,20 @@
 """
 Nikon BLE Remote Control for Linux
 
-A Python/Bleak implementation of the Nikon BLE remote shutter protocol,
+A Python/Bleak implementation of the Nikon BLE remote protocol,
 ported from furble's ESP32 C++ implementation.
 
 Supports Nikon cameras that use the ML-L7 wireless remote controller protocol
 (e.g., COOLPIX B600, P1100, Z6 III, etc.).
+
+Features:
+    - Shutter control (photo, bulb mode)
+    - Video recording start/stop
+    - Zoom in/out (experimental, for cameras like P1100)
+    - Multi-selector navigation (up/down/left/right/ok)
+    - Manual focus adjustment via multi-selector
+    - Fn1/Fn2 function buttons (menu, playback)
+    - BLE service discovery for protocol exploration
 
 Usage:
     # Scan for Nikon cameras
@@ -18,12 +27,23 @@ Usage:
     # Connect to a saved camera and enter interactive control
     python3 nikon_ble_remote.py connect
 
+    # Discover all BLE services/characteristics on a camera
+    python3 nikon_ble_remote.py discover
+
 Requirements:
     pip install bleak
 
 References:
     Protocol reverse-engineered from furble project:
     https://github.com/gkoh/furble
+
+Note on zoom/focus:
+    The ML-L7 remote supports zoom (+/-) and multi-selector (for focus in
+    manual focus mode) on cameras like the COOLPIX P1100. However, the exact
+    BLE commands for these features are not yet fully documented. This script
+    includes experimental support based on protocol analysis. Use the
+    'discover' command to enumerate all BLE characteristics and help map
+    the protocol on your specific camera.
 """
 
 import argparse
@@ -55,17 +75,36 @@ SERVICE_UUID = "0000de00-3dd4-4255-8d62-6dc7b9bd5561"
 REMOTE_PAIR_CHR_UUID = "00002087-3dd4-4255-8d62-6dc7b9bd5561"
 REMOTE_SHUTTER_CHR_UUID = "00002083-3dd4-4255-8d62-6dc7b9bd5561"
 REMOTE_IND1_CHR_UUID = "00002084-3dd4-4255-8d62-6dc7b9bd5561"
+REMOTE_W1_CHR_UUID = "00002082-3dd4-4255-8d62-6dc7b9bd5561"  # Writable, possibly for zoom/nav
+REMOTE_R1_CHR_UUID = "00002080-3dd4-4255-8d62-6dc7b9bd5561"  # Readable status
+REMOTE_R2_CHR_UUID = "00002086-3dd4-4255-8d62-6dc7b9bd5561"  # Readable status
 
 # Nikon company ID in manufacturer data
 COMPANY_ID = 0x0399
 
-# Control modes
+# Control modes (written to REMOTE_SHUTTER_CHR as [mode, command])
 MODE_SHUTTER = 0x02
 MODE_VIDEO = 0x03
+MODE_MENU = 0x04
+MODE_PLAYBACK = 0x05
 
 # Control commands
 CMD_PRESS = 0x02
 CMD_RELEASE = 0x00
+
+# Experimental zoom/navigation command bytes.
+# The ML-L7 remote supports zoom (+/-) and multi-selector on P1100.
+# These values are educated guesses based on protocol analysis.
+# If they don't work, use 'discover' + 'probe' to find correct values.
+MODE_ZOOM_IN = 0x06    # Experimental: zoom tele (+)
+MODE_ZOOM_OUT = 0x07   # Experimental: zoom wide (-)
+MODE_NAV_UP = 0x08     # Experimental: multi-selector up
+MODE_NAV_DOWN = 0x09   # Experimental: multi-selector down
+MODE_NAV_LEFT = 0x0A   # Experimental: multi-selector left
+MODE_NAV_RIGHT = 0x0B  # Experimental: multi-selector right
+MODE_NAV_OK = 0x0C     # Experimental: OK/apply button
+MODE_FN1 = 0x0D        # Experimental: Fn1 button
+MODE_FN2 = 0x0E        # Experimental: Fn2 button
 
 # Saved cameras config file
 CONFIG_DIR = Path.home() / ".config" / "nikon-ble-remote"
@@ -321,6 +360,216 @@ async def pair_with_camera(device) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Helper functions for interactive control
+# ---------------------------------------------------------------------------
+
+async def _send_mode_cmd(client, shutter_chr, mode: int, label: str,
+                         w1_chr=None):
+    """Send a press+release command using the given mode byte.
+
+    First tries the shutter characteristic (0x2083). If w1_chr is provided,
+    also sends to the W1 characteristic (0x2082) as a fallback in case
+    the command is handled there instead.
+    """
+    press = bytes([mode, CMD_PRESS])
+    release = bytes([mode, CMD_RELEASE])
+    try:
+        await client.write_gatt_char(shutter_chr, press, response=True)
+        await asyncio.sleep(0.1)
+        await client.write_gatt_char(shutter_chr, release, response=True)
+        print(f"  {label} (via 0x2083)")
+    except Exception as e:
+        print(f"  {label} failed on 0x2083: {e}")
+
+    # Also try W1 characteristic for experimental commands
+    if w1_chr is not None and mode not in (MODE_SHUTTER, MODE_VIDEO,
+                                            MODE_MENU, MODE_PLAYBACK):
+        try:
+            await client.write_gatt_char(w1_chr, press, response=True)
+            await asyncio.sleep(0.1)
+            await client.write_gatt_char(w1_chr, release, response=True)
+            print(f"  {label} (also sent via W1/0x2082)")
+        except Exception as e:
+            print(f"  {label} W1 write failed: {e}")
+
+
+async def _send_hold_cmd(client, shutter_chr, mode: int, hold_seconds: float,
+                         label: str, w1_chr=None):
+    """Send a press, hold for a duration, then release."""
+    press = bytes([mode, CMD_PRESS])
+    release = bytes([mode, CMD_RELEASE])
+    try:
+        await client.write_gatt_char(shutter_chr, press, response=True)
+        print(f"  {label} - holding...")
+        await asyncio.sleep(hold_seconds)
+        await client.write_gatt_char(shutter_chr, release, response=True)
+        print(f"  {label} - released")
+    except Exception as e:
+        print(f"  {label} failed on 0x2083: {e}")
+
+    if w1_chr is not None:
+        try:
+            await client.write_gatt_char(w1_chr, press, response=True)
+            await asyncio.sleep(hold_seconds)
+            await client.write_gatt_char(w1_chr, release, response=True)
+            print(f"  {label} (also via W1/0x2082)")
+        except Exception as e:
+            print(f"  {label} W1 write failed: {e}")
+
+
+async def _cmd_probe(client, shutter_chr, cmd: str):
+    """Probe a mode byte by sending [N, 0x02] then [N, 0x00] to shutter chr.
+
+    Usage: probe 6   (sends [0x06, 0x02] then [0x06, 0x00])
+           probe 0x10 (sends [0x10, 0x02] then [0x10, 0x00])
+    """
+    parts = cmd.split()
+    if len(parts) != 2:
+        print("  Usage: probe <mode_byte>  (e.g., 'probe 6' or 'probe 0x10')")
+        return
+    try:
+        mode_val = int(parts[1], 0)  # auto-detect base (decimal or 0x hex)
+        if mode_val < 0 or mode_val > 255:
+            raise ValueError("out of range")
+    except ValueError:
+        print(f"  Invalid mode byte: {parts[1]}")
+        return
+
+    press = bytes([mode_val, CMD_PRESS])
+    release = bytes([mode_val, CMD_RELEASE])
+    try:
+        await client.write_gatt_char(shutter_chr, press, response=True)
+        await asyncio.sleep(0.15)
+        await client.write_gatt_char(shutter_chr, release, response=True)
+        print(f"  Probed mode 0x{mode_val:02x}: sent [{mode_val:#04x}, 0x02] "
+              f"then [{mode_val:#04x}, 0x00]")
+    except Exception as e:
+        print(f"  Probe failed: {e}")
+
+
+async def _cmd_w1_write(client, w1_chr, cmd: str):
+    """Write arbitrary hex bytes to the W1 characteristic.
+
+    Usage: w1 06 02    (writes bytes [0x06, 0x02])
+           w1 ff       (writes byte [0xff])
+    """
+    if w1_chr is None:
+        print("  W1 characteristic not available on this camera.")
+        return
+    hex_str = cmd[3:].strip()
+    try:
+        data = bytes.fromhex(hex_str)
+    except ValueError:
+        print(f"  Invalid hex: '{hex_str}'. Use space-separated hex bytes, e.g., 'w1 06 02'")
+        return
+    try:
+        await client.write_gatt_char(w1_chr, data, response=True)
+        print(f"  Wrote to W1 (0x2082): {data.hex(' ')}")
+    except Exception as e:
+        print(f"  W1 write failed: {e}")
+
+
+async def _cmd_read_all(client, service):
+    """Read and display all readable characteristics in the Nikon service."""
+    print("  Reading all characteristics in Nikon service:")
+    for char in service.characteristics:
+        props = char.properties
+        uuid_short = char.uuid.split("-")[0]
+        if "read" in props:
+            try:
+                val = await client.read_gatt_char(char)
+                print(f"    {char.uuid} [{uuid_short}] = {val.hex(' ')} "
+                      f"({props})")
+            except Exception as e:
+                print(f"    {char.uuid} [{uuid_short}] read error: {e} "
+                      f"({props})")
+        else:
+            print(f"    {char.uuid} [{uuid_short}] (not readable) ({props})")
+
+
+# ---------------------------------------------------------------------------
+# BLE Service Discovery
+# ---------------------------------------------------------------------------
+
+async def discover_camera(device_or_address):
+    """Connect to a BLE device and enumerate all services and characteristics.
+
+    This is useful for reverse-engineering the protocol - it shows every
+    service, characteristic, and descriptor available on the camera, along
+    with their properties (read/write/notify/indicate) and current values.
+    """
+    print(f"\nConnecting to {device_or_address} for service discovery...")
+
+    try:
+        async with BleakClient(device_or_address, timeout=30.0) as client:
+            print("  Connected!\n")
+            print("=" * 70)
+            print("  BLE Services and Characteristics")
+            print("=" * 70)
+
+            for service in client.services:
+                print(f"\n  Service: {service.uuid}")
+                print(f"  Description: {service.description or 'Unknown'}")
+
+                for char in service.characteristics:
+                    props = ", ".join(char.properties)
+                    print(f"\n    Characteristic: {char.uuid}")
+                    print(f"      Properties: {props}")
+                    print(f"      Handle: {char.handle}")
+
+                    # Try to read value if readable
+                    if "read" in char.properties:
+                        try:
+                            value = await client.read_gatt_char(char)
+                            print(f"      Value (hex): {value.hex(' ')}")
+                            # Try to decode as ASCII
+                            try:
+                                text = value.decode("ascii", errors="replace")
+                                if text.isprintable():
+                                    print(f"      Value (ascii): {text}")
+                            except Exception:
+                                pass
+                        except Exception as e:
+                            print(f"      Read error: {e}")
+
+                    # List descriptors
+                    for desc in char.descriptors:
+                        try:
+                            desc_val = await client.read_gatt_descriptor(desc.handle)
+                            print(f"      Descriptor: {desc.uuid} = {desc_val.hex(' ')}")
+                        except Exception:
+                            print(f"      Descriptor: {desc.uuid} (unreadable)")
+
+            print("\n" + "=" * 70)
+            print("  Discovery complete!")
+            print("=" * 70)
+
+            # Highlight known Nikon characteristics
+            nikon_svc = client.services.get_service(SERVICE_UUID)
+            if nikon_svc:
+                print("\n  Known Nikon characteristics found:")
+                known = {
+                    REMOTE_PAIR_CHR_UUID: "REMOTE_PAIR (pairing handshake)",
+                    REMOTE_SHUTTER_CHR_UUID: "REMOTE_SHUTTER (shutter/video control)",
+                    REMOTE_IND1_CHR_UUID: "REMOTE_IND1 (status indications)",
+                    REMOTE_W1_CHR_UUID: "REMOTE_W1 (writable, possibly zoom/nav)",
+                    REMOTE_R1_CHR_UUID: "REMOTE_R1 (readable status)",
+                    REMOTE_R2_CHR_UUID: "REMOTE_R2 (readable status)",
+                }
+                for char in nikon_svc.characteristics:
+                    label = known.get(char.uuid, "UNKNOWN - needs investigation")
+                    props = ", ".join(char.properties)
+                    print(f"    {char.uuid}  [{props}]")
+                    print(f"      -> {label}")
+            else:
+                print("\n  Warning: Nikon service UUID not found!")
+                print("  This device may not be a compatible Nikon camera.")
+
+    except Exception as e:
+        print(f"  Error during discovery: {e}")
+
+
+# ---------------------------------------------------------------------------
 # Remote Control (connect to saved camera)
 # ---------------------------------------------------------------------------
 
@@ -460,6 +709,11 @@ async def connect_and_control(camera_info: dict):
             await client.write_gatt_char(pair_chr, stage5_msg, response=True)
             print("  Handshake complete!\n")
 
+            # Look for the W1 writable characteristic (may be used for zoom/nav)
+            w1_chr = service.get_characteristic(REMOTE_W1_CHR_UUID)
+            if w1_chr:
+                print("  Found W1 writable characteristic (potential zoom/nav).")
+
             # Interactive control loop
             print("=" * 50)
             print("  Nikon Remote Control")
@@ -470,6 +724,26 @@ async def connect_and_control(camera_info: dict):
             print("  s        - Shutter press (hold)")
             print("  r        - Shutter release")
             print("  v        - Start/stop video recording")
+            print("  -------- Zoom (experimental) --------")
+            print("  +/=      - Zoom in (tele)")
+            print("  -        - Zoom out (wide)")
+            print("  z        - Continuous zoom in (hold 1s)")
+            print("  x        - Continuous zoom out (hold 1s)")
+            print("  -------- Navigation (experimental) --------")
+            print("  w/up     - Multi-selector up")
+            print("  a/left   - Multi-selector left")
+            print("  d/right  - Multi-selector right")
+            print("  k/down   - Multi-selector down")
+            print("  o/ok     - OK / apply")
+            print("  -------- Function buttons --------")
+            print("  m        - Menu (MODE_MENU press+release)")
+            print("  b        - Playback (MODE_PLAYBACK press+release)")
+            print("  1        - Fn1 (experimental)")
+            print("  2        - Fn2 (experimental)")
+            print("  -------- Discovery --------")
+            print("  probe N  - Send byte [N, 0x02] to shutter chr (test modes)")
+            print("  w1 HH..  - Write hex bytes to W1 characteristic")
+            print("  read     - Read all readable characteristics")
             print("  q        - Quit")
             print()
 
@@ -492,42 +766,74 @@ async def connect_and_control(camera_info: dict):
                     break
                 elif cmd == "" or cmd == "p":
                     # Take a photo: press then release
-                    shutter_press = bytes([MODE_SHUTTER, CMD_PRESS])
-                    shutter_release = bytes([MODE_SHUTTER, CMD_RELEASE])
-                    await client.write_gatt_char(shutter_chr, shutter_press, response=True)
-                    await asyncio.sleep(0.1)
-                    await client.write_gatt_char(shutter_chr, shutter_release, response=True)
-                    print("  Shutter fired!")
+                    await _send_mode_cmd(client, shutter_chr, MODE_SHUTTER, "Shutter fired!")
                 elif cmd == "s":
                     # Shutter press (bulb mode - hold open)
-                    shutter_press = bytes([MODE_SHUTTER, CMD_PRESS])
-                    await client.write_gatt_char(shutter_chr, shutter_press, response=True)
+                    await client.write_gatt_char(
+                        shutter_chr, bytes([MODE_SHUTTER, CMD_PRESS]), response=True)
                     print("  Shutter pressed (holding)...")
                 elif cmd == "r":
                     # Shutter release
-                    shutter_release = bytes([MODE_SHUTTER, CMD_RELEASE])
-                    await client.write_gatt_char(shutter_chr, shutter_release, response=True)
+                    await client.write_gatt_char(
+                        shutter_chr, bytes([MODE_SHUTTER, CMD_RELEASE]), response=True)
                     print("  Shutter released.")
                 elif cmd == "v":
                     # Toggle video recording
-                    if not video_recording:
-                        video_press = bytes([MODE_VIDEO, CMD_PRESS])
-                        await client.write_gatt_char(shutter_chr, video_press, response=True)
-                        await asyncio.sleep(0.1)
-                        video_release = bytes([MODE_VIDEO, CMD_RELEASE])
-                        await client.write_gatt_char(shutter_chr, video_release, response=True)
-                        video_recording = True
-                        print("  Video recording started!")
-                    else:
-                        video_press = bytes([MODE_VIDEO, CMD_PRESS])
-                        await client.write_gatt_char(shutter_chr, video_press, response=True)
-                        await asyncio.sleep(0.1)
-                        video_release = bytes([MODE_VIDEO, CMD_RELEASE])
-                        await client.write_gatt_char(shutter_chr, video_release, response=True)
-                        video_recording = False
-                        print("  Video recording stopped!")
+                    await _send_mode_cmd(client, shutter_chr, MODE_VIDEO,
+                                         "Video toggled!")
+                    video_recording = not video_recording
+                # --- Zoom commands ---
+                elif cmd in ("+", "="):
+                    await _send_mode_cmd(client, shutter_chr, MODE_ZOOM_IN,
+                                         "Zoom in (tele)", w1_chr=w1_chr)
+                elif cmd == "-":
+                    await _send_mode_cmd(client, shutter_chr, MODE_ZOOM_OUT,
+                                         "Zoom out (wide)", w1_chr=w1_chr)
+                elif cmd == "z":
+                    # Continuous zoom in (hold for 1 second)
+                    await _send_hold_cmd(client, shutter_chr, MODE_ZOOM_IN,
+                                         1.0, "Zoom in (hold 1s)", w1_chr=w1_chr)
+                elif cmd == "x":
+                    # Continuous zoom out (hold for 1 second)
+                    await _send_hold_cmd(client, shutter_chr, MODE_ZOOM_OUT,
+                                         1.0, "Zoom out (hold 1s)", w1_chr=w1_chr)
+                # --- Navigation / multi-selector commands ---
+                elif cmd in ("w", "up"):
+                    await _send_mode_cmd(client, shutter_chr, MODE_NAV_UP,
+                                         "Nav: up", w1_chr=w1_chr)
+                elif cmd in ("k", "down"):
+                    await _send_mode_cmd(client, shutter_chr, MODE_NAV_DOWN,
+                                         "Nav: down", w1_chr=w1_chr)
+                elif cmd in ("a", "left"):
+                    await _send_mode_cmd(client, shutter_chr, MODE_NAV_LEFT,
+                                         "Nav: left", w1_chr=w1_chr)
+                elif cmd in ("d", "right"):
+                    await _send_mode_cmd(client, shutter_chr, MODE_NAV_RIGHT,
+                                         "Nav: right", w1_chr=w1_chr)
+                elif cmd in ("o", "ok"):
+                    await _send_mode_cmd(client, shutter_chr, MODE_NAV_OK,
+                                         "Nav: OK", w1_chr=w1_chr)
+                # --- Function buttons ---
+                elif cmd == "m":
+                    await _send_mode_cmd(client, shutter_chr, MODE_MENU, "Menu")
+                elif cmd == "b":
+                    await _send_mode_cmd(client, shutter_chr, MODE_PLAYBACK,
+                                         "Playback")
+                elif cmd == "1":
+                    await _send_mode_cmd(client, shutter_chr, MODE_FN1,
+                                         "Fn1", w1_chr=w1_chr)
+                elif cmd == "2":
+                    await _send_mode_cmd(client, shutter_chr, MODE_FN2,
+                                         "Fn2", w1_chr=w1_chr)
+                # --- Discovery / probe commands ---
+                elif cmd.startswith("probe "):
+                    await _cmd_probe(client, shutter_chr, cmd)
+                elif cmd.startswith("w1 "):
+                    await _cmd_w1_write(client, w1_chr, cmd)
+                elif cmd == "read":
+                    await _cmd_read_all(client, service)
                 else:
-                    print("  Unknown command. Use Enter/s/r/v/q")
+                    print("  Unknown command. Type 'q' to quit.")
 
     except Exception as e:
         print(f"  Error: {e}")
@@ -572,6 +878,20 @@ def main():
     # list
     subparsers.add_parser("list", help="List saved cameras")
 
+    # discover
+    discover_parser = subparsers.add_parser(
+        "discover",
+        help="Discover all BLE services/characteristics on a camera",
+    )
+    discover_parser.add_argument(
+        "-a", "--address", type=str, default=None,
+        help="Camera BLE address (if not specified, scans for Nikon cameras)",
+    )
+    discover_parser.add_argument(
+        "-t", "--timeout", type=float, default=15.0,
+        help="Scan timeout in seconds (default: 15)",
+    )
+
     # delete
     delete_parser = subparsers.add_parser("delete", help="Delete a saved camera")
     delete_parser.add_argument(
@@ -591,6 +911,8 @@ def main():
         asyncio.run(cmd_pair(args))
     elif args.command == "connect":
         asyncio.run(cmd_connect(args))
+    elif args.command == "discover":
+        asyncio.run(cmd_discover(args))
     elif args.command == "list":
         cmd_list()
     elif args.command == "delete":
@@ -666,6 +988,33 @@ def cmd_list():
     for cam in cameras:
         print(f"  {cam['name']} [{cam['address']}] "
               f"device_id=0x{cam['device_id']:08x}")
+
+
+async def cmd_discover(args):
+    if args.address:
+        await discover_camera(args.address)
+    else:
+        # Scan for Nikon cameras first, then discover the selected one
+        devices = await scan_for_nikons(timeout=args.timeout)
+        if not devices:
+            return
+
+        if len(devices) == 1:
+            choice = 0
+        else:
+            print("\nSelect a camera to discover:")
+            for i, dev in enumerate(devices):
+                print(f"  [{i}] {dev.name or 'Unknown'} [{dev.address}]")
+            try:
+                choice = int(input("\nEnter number: ").strip())
+                if choice < 0 or choice >= len(devices):
+                    print("Invalid selection.")
+                    return
+            except (ValueError, EOFError):
+                print("Invalid input.")
+                return
+
+        await discover_camera(devices[choice].address)
 
 
 def cmd_delete(args):
