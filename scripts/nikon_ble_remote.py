@@ -316,6 +316,27 @@ async def pair_with_camera(device) -> bool:
         async with BleakClient(device.address, timeout=30.0) as client:
             print("  Connected!")
 
+            # ---------------------------------------------------------------
+            # BLE-level bonding (required by Nikon before GATT writes)
+            # ---------------------------------------------------------------
+            # Furble's Device.cpp configures NimBLE with:
+            #   setSecurityAuth(bonding=true, mitm=true, sc=true)
+            #   setSecurityIOCap(DISPLAY_YESNO)
+            # The camera requires an encrypted link before accepting
+            # writes to the pairing characteristic.
+            # ---------------------------------------------------------------
+            try:
+                print("  Initiating BLE bonding...")
+                paired = await client.pair()
+                if paired:
+                    print("  BLE bonding established.")
+                else:
+                    print("  Warning: BLE bonding returned False, trying anyway...")
+            except Exception as e:
+                # Some BlueZ versions auto-bond or don't need explicit pair()
+                print(f"  BLE bonding note: {e}")
+                print("  Continuing anyway (BlueZ may have auto-bonded)...")
+
             # Discover services
             services = client.services
             service = services.get_service(SERVICE_UUID)
@@ -745,6 +766,18 @@ async def connect_and_control(camera_info: dict):
     try:
         async with BleakClient(target_device.address, timeout=30.0) as client:
             print("  Connected!")
+
+            # BLE-level bonding (required by Nikon before GATT writes)
+            try:
+                print("  Initiating BLE bonding...")
+                paired = await client.pair()
+                if paired:
+                    print("  BLE bonding established.")
+                else:
+                    print("  Warning: BLE bonding returned False, trying anyway...")
+            except Exception as e:
+                print(f"  BLE bonding note: {e}")
+                print("  Continuing anyway (BlueZ may have auto-bonded)...")
 
             services = client.services
             service = services.get_service(SERVICE_UUID)
