@@ -51,6 +51,7 @@ import asyncio
 import json
 import os
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -261,6 +262,151 @@ async def scan_for_nikons(timeout: float = 10.0) -> list:
 
 
 # ---------------------------------------------------------------------------
+# BLE Bonding Helper
+# ---------------------------------------------------------------------------
+
+AGENT_PATH = "/nikon_ble_remote/agent"
+
+
+async def _register_dbus_agent():
+    """Register a BlueZ D-Bus agent that auto-accepts BLE pairing.
+
+    Nikon cameras require an encrypted BLE link before accepting GATT writes.
+    On ESP32, NimBLE handles this transparently. On Linux, we need to register
+    a BlueZ agent with NoInputNoOutput capability so that "Just Works" pairing
+    is used (no user interaction required).
+
+    Returns a MessageBus instance (keep alive until pairing is done) or None.
+    """
+    try:
+        from dbus_fast.aio import MessageBus
+        from dbus_fast.service import ServiceInterface, method as dbus_method
+        from dbus_fast import BusType
+    except ImportError:
+        return None
+
+    class AutoAcceptAgent(ServiceInterface):
+        """BlueZ Agent1 that auto-accepts all pairing requests."""
+
+        def __init__(self):
+            super().__init__("org.bluez.Agent1")
+
+        @dbus_method()
+        def Release(self) -> None:
+            pass
+
+        @dbus_method()
+        def RequestConfirmation(self, device: "o", passkey: "u") -> None:
+            # Auto-confirm numeric comparison
+            pass
+
+        @dbus_method()
+        def RequestAuthorization(self, device: "o") -> None:
+            pass
+
+        @dbus_method()
+        def AuthorizeService(self, device: "o", uuid: "s") -> None:
+            pass
+
+        @dbus_method()
+        def Cancel(self) -> None:
+            pass
+
+    try:
+        bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        agent = AutoAcceptAgent()
+        bus.export(AGENT_PATH, agent)
+
+        introspection = await bus.introspect("org.bluez", "/org/bluez")
+        proxy = bus.get_proxy_object("org.bluez", "/org/bluez", introspection)
+        agent_mgr = proxy.get_interface("org.bluez.AgentManager1")
+
+        await agent_mgr.call_register_agent(AGENT_PATH, "NoInputNoOutput")
+        try:
+            await agent_mgr.call_request_default_agent(AGENT_PATH)
+        except Exception:
+            pass  # May fail if another default agent exists; still OK
+
+        return bus
+    except Exception as e:
+        print(f"  D-Bus agent registration failed: {e}")
+        return None
+
+
+async def _unregister_dbus_agent(bus):
+    """Unregister our BlueZ agent and disconnect from D-Bus."""
+    if bus is None:
+        return
+    try:
+        introspection = await bus.introspect("org.bluez", "/org/bluez")
+        proxy = bus.get_proxy_object("org.bluez", "/org/bluez", introspection)
+        agent_mgr = proxy.get_interface("org.bluez.AgentManager1")
+        await agent_mgr.call_unregister_agent(AGENT_PATH)
+    except Exception:
+        pass
+    try:
+        bus.disconnect()
+    except Exception:
+        pass
+
+
+def _bluetoothctl_trust(address: str):
+    """Use bluetoothctl to trust a device (fallback for bonding)."""
+    try:
+        subprocess.run(
+            ["bluetoothctl", "trust", address],
+            timeout=5,
+            capture_output=True,
+        )
+    except Exception:
+        pass
+
+
+async def _ble_bond(client) -> object:
+    """Establish BLE-level bonding with the connected device.
+
+    Tries multiple strategies:
+    1. Register a D-Bus auto-accept agent, then pair via Bleak
+    2. Fall back to bluetoothctl trust if agent registration fails
+    3. If all bonding attempts fail, still continue (some operations
+       might work without bonding on certain firmware versions)
+
+    Returns the D-Bus MessageBus (to keep the agent alive) or None.
+    """
+    address = client.address
+
+    # Strategy 1: Register our own agent and pair
+    print("  Setting up BLE bonding agent...")
+    bus = await _register_dbus_agent()
+    if bus is not None:
+        print("  Auto-accept agent registered.")
+
+    # Trust the device via bluetoothctl (helps with some BlueZ versions)
+    _bluetoothctl_trust(address)
+
+    # Attempt BLE pairing
+    try:
+        print("  Initiating BLE pairing...")
+        result = await client.pair()
+        if result:
+            print("  BLE pairing successful!")
+        else:
+            print("  BLE pairing returned False, continuing anyway...")
+    except Exception as e:
+        err_str = str(e)
+        if "AlreadyExists" in err_str or "Already" in err_str:
+            print("  Device already paired (OK).")
+        elif "AuthenticationFailed" in err_str:
+            print(f"  BLE pairing failed: {e}")
+            print("  Trying alternative: write without encryption...")
+        else:
+            print(f"  BLE pairing note: {e}")
+            print("  Continuing anyway...")
+
+    return bus
+
+
+# ---------------------------------------------------------------------------
 # Remote Pairing Protocol
 # ---------------------------------------------------------------------------
 
@@ -325,17 +471,7 @@ async def pair_with_camera(device) -> bool:
             # The camera requires an encrypted link before accepting
             # writes to the pairing characteristic.
             # ---------------------------------------------------------------
-            try:
-                print("  Initiating BLE bonding...")
-                paired = await client.pair()
-                if paired:
-                    print("  BLE bonding established.")
-                else:
-                    print("  Warning: BLE bonding returned False, trying anyway...")
-            except Exception as e:
-                # Some BlueZ versions auto-bond or don't need explicit pair()
-                print(f"  BLE bonding note: {e}")
-                print("  Continuing anyway (BlueZ may have auto-bonded)...")
+            agent_bus = await _ble_bond(client)
 
             # Discover services
             services = client.services
@@ -366,7 +502,12 @@ async def pair_with_camera(device) -> bool:
             # Stage 1 -> 2: Send our identity
             print(f"\n  -> Sending stage 1: ts=0x{timestamp:016x} "
                   f"id=0x{device_id:08x} nonce=0x{nonce:08x}")
-            await client.write_gatt_char(pair_chr, stage1_msg, response=True)
+            try:
+                await client.write_gatt_char(pair_chr, stage1_msg, response=True)
+            except Exception as write_err:
+                print(f"  Write-with-response failed: {write_err}")
+                print("  Retrying with write-without-response...")
+                await client.write_gatt_char(pair_chr, stage1_msg, response=False)
 
             # Wait for stage 2 response
             try:
@@ -768,16 +909,7 @@ async def connect_and_control(camera_info: dict):
             print("  Connected!")
 
             # BLE-level bonding (required by Nikon before GATT writes)
-            try:
-                print("  Initiating BLE bonding...")
-                paired = await client.pair()
-                if paired:
-                    print("  BLE bonding established.")
-                else:
-                    print("  Warning: BLE bonding returned False, trying anyway...")
-            except Exception as e:
-                print(f"  BLE bonding note: {e}")
-                print("  Continuing anyway (BlueZ may have auto-bonded)...")
+            agent_bus = await _ble_bond(client)
 
             services = client.services
             service = services.get_service(SERVICE_UUID)
